@@ -5,6 +5,13 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <Preferences.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+
+// OLED pins and definition
+#define SDA_PIN 5
+#define SCL_PIN 6
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 
 #define NUMBER_OF_BUFFERS 5
 #define MINUTES_GRAPH_BUFFER_MAX 1440
@@ -298,8 +305,37 @@ void update_minute_tick() {
     }
 }
 
+// OLED Display Helper
+void updateOLEDDisplay(uint32_t packets, float voltage) {
+    u8g2.clearBuffer();
+    u8g2.setDrawColor(1);
+    u8g2.setFont(u8g2_font_5x8_tr);
+
+    char pkt_str[32];
+    snprintf(pkt_str, sizeof(pkt_str), "Pkts: %u", packets);
+    u8g2.drawStr(0, 12, pkt_str);
+
+    char volt_str[32];
+    snprintf(volt_str, sizeof(volt_str), "Volt: %.2fV", voltage);
+    u8g2.drawStr(0, 28, volt_str);
+
+    u8g2.sendBuffer();
+}
+
 void setup() {
     Serial.begin(115200);
+
+    // Initialize I2C and OLED display
+    Wire.begin(SDA_PIN, SCL_PIN);
+    u8g2.begin();
+
+    // Draw initial state or loading screen
+    u8g2.clearBuffer();
+    u8g2.setDrawColor(1);
+    u8g2.setFont(u8g2_font_5x8_tr);
+    u8g2.drawStr(0, 12, "Booting...");
+    u8g2.drawStr(0, 28, "Waiting pkts");
+    u8g2.sendBuffer();
 
     bufferMutex = xSemaphoreCreateMutex();
     loadSettings();
@@ -322,11 +358,18 @@ void setup() {
         udp.onPacket([](AsyncUDPPacket packet) {
             if (packet.length() == sizeof(telemetry_frame)) {
                 // Mutex protection for last_frame and new_packet_received
+                uint32_t current_packets = 0;
+                float current_voltage = 0.0f;
                 if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                     memcpy(&last_frame, packet.data(), sizeof(telemetry_frame));
                     new_packet_received = true;
                     total_packets++;
+                    current_packets = total_packets;
+                    current_voltage = last_frame.voltage_ADC0;
                     xSemaphoreGive(bufferMutex);
+                }
+                if (current_packets > 0) {
+                    updateOLEDDisplay(current_packets, current_voltage);
                 }
             }
         });
