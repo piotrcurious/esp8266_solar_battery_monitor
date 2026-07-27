@@ -213,18 +213,27 @@ const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function fetchData() {
+            // Fetch status independently with cache-busting to ensure real-time packet & IP updates
             try {
-                const response = await fetch('/data');
-                const buffer = await response.arrayBuffer();
-                telemetryData = new Float32Array(buffer);
-
-                const statusRes = await fetch('/status');
+                const statusRes = await fetch('/status?t=' + Date.now());
                 const status = await statusRes.json();
                 document.getElementById('pkt').innerText = status.packets;
                 document.getElementById('ips').innerText = status.ips;
+            } catch (e) {
+                console.error("Error fetching status:", e);
+            }
 
-                draw();
-            } catch (e) {}
+            // Fetch graph binary data independently
+            try {
+                const response = await fetch('/data?t=' + Date.now());
+                if (response.ok) {
+                    const buffer = await response.arrayBuffer();
+                    telemetryData = new Float32Array(buffer);
+                    draw();
+                }
+            } catch (e) {
+                console.error("Error fetching telemetry data:", e);
+            }
         }
 
         function draw() {
@@ -441,6 +450,7 @@ void setup() {
 
             return bytes_to_copy;
         });
+        response->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         request->send(response);
     });
 
@@ -453,7 +463,9 @@ void setup() {
         json += "\"ips\":\"STA: " + WiFi.localIP().toString() + ", AP: " + WiFi.softAPIP().toString() + "\"";
 #endif
         json += "}";
-        request->send(200, "application/json", json);
+        AsyncWebServerResponse *response = request->beginResponse(200, "application/json", json);
+        response->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        request->send(response);
     });
 
     server.on("/settings", HTTP_POST, [](AsyncWebServerRequest *request){
