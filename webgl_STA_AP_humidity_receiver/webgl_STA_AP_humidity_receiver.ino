@@ -469,8 +469,10 @@ void loop() {
         last_tick = millis();
     }
 
-    // Safely update display in main loop/thread context rather than async callback
-    if (update_display_flag) {
+    // Safely update display in main loop/thread context rather than async callback,
+    // rate-limiting display updates to at most once per 1000ms to prevent CPU starvation on ESP32-C3
+    static uint32_t last_display_time = 0;
+    if (update_display_flag && (millis() - last_display_time >= 1000)) {
         uint32_t p;
         float v;
         if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
@@ -479,6 +481,7 @@ void loop() {
             update_display_flag = false;
             xSemaphoreGive(bufferMutex);
             updateOLEDDisplay(p, v);
+            last_display_time = millis();
         }
     }
 
@@ -486,4 +489,7 @@ void loop() {
     if (reboot_requested && (millis() - reboot_timer >= 1000)) {
         ESP.restart();
     }
+
+    // Yield CPU time to background FreeRTOS tasks (WiFi, AsyncWebServer, etc.)
+    delay(10);
 }
