@@ -14,7 +14,21 @@
 // OLED pins and definition
 #define SDA_PIN 5
 #define SCL_PIN 6
+#define BUTTON_PIN 9  // ESP32-C3 Boot button is on GPIO 9
 U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
+
+// Display modes:
+// 0: Overall (Packets + Voltage)
+// 1: Voltage
+// 2: Temperature
+// 3: Humidity
+// 4: RSSI
+// 5: Radio Active Time
+#define NUM_OLED_MODES 6
+int oled_display_mode = 0;
+bool oled_is_asleep = false;
+uint32_t oled_last_activity = 0;
+const uint32_t oled_timeout_ms = 3600000; // 1 hour
 
 #define NUMBER_OF_BUFFERS 5
 #define MINUTES_GRAPH_BUFFER_MAX 1440
@@ -30,7 +44,7 @@ bool has_any_packet = false;
 // Flags for deferring operations to loop() to avoid crashes in async/interrupt handlers
 volatile bool update_display_flag = false;
 uint32_t last_displayed_packets = 0;
-float last_displayed_voltage = 0.0f;
+telemetry_frame last_displayed_frame;
 
 volatile bool reboot_requested = false;
 uint32_t reboot_timer = 0;
@@ -331,7 +345,12 @@ const char index_html[] PROGMEM = R"rawliteral(
                 // viewOffset contains normal WebGL offset coords [-1.0, 1.0] and viewScale is scaling multiplier
                 // Map the vertical height segment to percentage height
                 const yOffsetPct = (1.0 - viewOffset[1]) * 50;
-                labelDiv.style.top = `calc(${yOffsetPct}% - 20px)`;
+                if (currentMode === -1 && !isStacked) {
+                    // Stagger the overlays in non-stacked combined/overlay view to prevent overlapping in the top-right
+                    labelDiv.style.top = `calc(10px + ${idx * 30}px)`;
+                } else {
+                    labelDiv.style.top = `calc(${yOffsetPct}% - 20px)`;
+                }
                 labelDiv.style.right = '20px';
 
                 const formattedMin = min.toFixed(1);
@@ -392,24 +411,55 @@ void update_minute_tick() {
 }
 
 // OLED Display Helper
-void updateOLEDDisplay(uint32_t packets, float voltage) {
+void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
+    if (oled_is_asleep) {
+        return;
+    }
+
     u8g2.clearBuffer();
     u8g2.setDrawColor(1);
     u8g2.setFont(u8g2_font_5x8_tr);
 
-    char pkt_str[32];
-    snprintf(pkt_str, sizeof(pkt_str), "Pkts: %u", packets);
-    u8g2.drawStr(0, 12, pkt_str);
+    char line1[32] = "";
+    char line2[32] = "";
 
-    char volt_str[32];
-    snprintf(volt_str, sizeof(volt_str), "Volt: %.2fV", voltage);
-    u8g2.drawStr(0, 28, volt_str);
+    switch (oled_display_mode) {
+        case 0: // Overall
+            snprintf(line1, sizeof(line1), "Pkts: %u", packets);
+            snprintf(line2, sizeof(line2), "Volt: %.2fV", frame.voltage_ADC0);
+            break;
+        case 1: // Voltage
+            snprintf(line1, sizeof(line1), "MODE: Voltage");
+            snprintf(line2, sizeof(line2), "%.2f V", frame.voltage_ADC0);
+            break;
+        case 2: // Temperature
+            snprintf(line1, sizeof(line1), "MODE: Temp");
+            snprintf(line2, sizeof(line2), "%.1f C", frame.SH4x_temperature);
+            break;
+        case 3: // Humidity
+            snprintf(line1, sizeof(line1), "MODE: Humid");
+            snprintf(line2, sizeof(line2), "%.1f %%", frame.SH4x_rel_humidity);
+            break;
+        case 4: // RSSI
+            snprintf(line1, sizeof(line1), "MODE: RSSI");
+            snprintf(line2, sizeof(line2), "%.1f dBm", frame.wifi_rssi);
+            break;
+        case 5: // Radio Active Time
+            snprintf(line1, sizeof(line1), "MODE: RadioTx");
+            snprintf(line2, sizeof(line2), "%.1f ms", frame.radio_active_time);
+            break;
+    }
 
+    u8g2.drawStr(0, 12, line1);
+    u8g2.drawStr(0, 28, line2);
     u8g2.sendBuffer();
 }
 
 void setup() {
     Serial.begin(115200);
+
+    // Initialize built-in Boot Button
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
 
     // Initialize I2C and OLED display
     Wire.begin(SDA_PIN, SCL_PIN);
@@ -424,6 +474,7 @@ void setup() {
     u8g2.sendBuffer();
 
     bufferMutex = xSemaphoreCreateMutex();
+    oled_last_activity = millis();
     loadSettings();
 
     // Dynamic allocation of individual buffers
@@ -457,7 +508,7 @@ void setup() {
 
                     // Safely set display update payload to be processed in loop()
                     last_displayed_packets = total_packets;
-                    last_displayed_voltage = last_frame.voltage_ADC0;
+                    last_displayed_frame = last_frame;
                     update_display_flag = true;
 
                     xSemaphoreGive(bufferMutex);
@@ -557,18 +608,56 @@ void loop() {
         last_tick = millis();
     }
 
+    // Scan for debounced button press (Boot button is on GPIO 9, active LOW)
+    static uint8_t last_btn_state = HIGH;
+    static uint32_t last_debounce_time = 0;
+    uint8_t current_btn_state = digitalRead(BUTTON_PIN);
+
+    if (current_btn_state != last_btn_state) {
+        if (millis() - last_debounce_time >= 50) { // 50ms debounce time
+            last_debounce_time = millis();
+            if (current_btn_state == LOW) { // Button was pressed down
+                if (oled_is_asleep) {
+                    // Wake up display and restore previously saved mode
+                    oled_is_asleep = false;
+                    u8g2.setPowerSave(0);
+                    // Reset inactivity timer
+                    oled_last_activity = millis();
+
+                    // Immediately trigger display refresh with the restored mode
+                    update_display_flag = true;
+                } else {
+                    // Display is already active, cycle through modes (0 to 5)
+                    oled_display_mode = (oled_display_mode + 1) % NUM_OLED_MODES;
+                    // Reset inactivity timer
+                    oled_last_activity = millis();
+
+                    // Immediately trigger display refresh
+                    update_display_flag = true;
+                }
+            }
+            last_btn_state = current_btn_state;
+        }
+    }
+
+    // Handle 1 hour inactivity display sleep
+    if (!oled_is_asleep && (millis() - oled_last_activity >= oled_timeout_ms)) {
+        oled_is_asleep = true;
+        u8g2.setPowerSave(1); // Put display in power saving sleep mode
+    }
+
     // Safely update display in main loop/thread context rather than async callback,
     // rate-limiting display updates to at most once per 1000ms to prevent CPU starvation on ESP32-C3
     static uint32_t last_display_time = 0;
     if (update_display_flag && (millis() - last_display_time >= 1000)) {
         uint32_t p;
-        float v;
+        telemetry_frame f;
         if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             p = last_displayed_packets;
-            v = last_displayed_voltage;
+            f = last_displayed_frame;
             update_display_flag = false;
             xSemaphoreGive(bufferMutex);
-            updateOLEDDisplay(p, v);
+            updateOLEDDisplay(p, f);
             last_display_time = millis();
         }
     }
