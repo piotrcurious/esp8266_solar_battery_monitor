@@ -83,9 +83,30 @@ const char index_html[] PROGMEM = R"rawliteral(
         .modal-content h2 { margin-top: 0; font-size: 18px; }
         .modal-content input { width: 100%; padding: 8px; margin: 10px 0; background: #333; border: 1px solid #555; color: white; box-sizing: border-box; }
         .modal-content .actions { display: flex; justify-content: flex-end; gap: 10px; }
+
+        /* Graph Labels Overlay */
+        .graph-label-overlay {
+            position: absolute;
+            pointer-events: none;
+            font-family: monospace;
+            font-size: 11px;
+            color: #ccc;
+            background: rgba(10, 10, 10, 0.85);
+            padding: 4px 8px;
+            border-radius: 4px;
+            border: 1px solid #333;
+            z-index: 5;
+            box-shadow: 0 0 8px rgba(0,0,0,0.5);
+        }
+        .graph-min-max {
+            font-size: 10px;
+            opacity: 0.8;
+            margin-left: 5px;
+        }
     </style>
 </head>
 <body>
+    <div id="labels-container"></div>
     <div id="controls">
         <div style="margin-bottom:10px; font-weight:bold; color:#aaa; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Channels</div>
         <button id="btn-combined" class="btn active" onclick="setMode(-1)"><span class="legend-color" style="background:white; border:1px solid #888"></span>Overlay View</button>
@@ -125,12 +146,28 @@ const char index_html[] PROGMEM = R"rawliteral(
         let isStacked = false;
         let telemetryData = new Float32Array(5 * 1440);
 
+        const channelNames = [
+            "TX Active",
+            "Voltage",
+            "RSSI",
+            "Humidity",
+            "Temperature"
+        ];
+
         const colors = [
             [1.0, 0.2, 0.2, 1.0], // Red
             [0.2, 1.0, 0.2, 1.0], // Green
             [1.0, 1.0, 0.2, 1.0], // Yellow
             [0.3, 0.6, 1.0, 1.0], // Blue
             [0.9, 0.9, 0.9, 1.0]  // White
+        ];
+
+        const colorHex = [
+            "#ff3333",
+            "#33ff33",
+            "#ffff33",
+            "#4da6ff",
+            "#e6e6e6"
         ];
 
         const vsSource = `
@@ -247,14 +284,19 @@ const char index_html[] PROGMEM = R"rawliteral(
             gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
             gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, 0, 0);
 
+            const labelsContainer = document.getElementById('labels-container');
+            labelsContainer.innerHTML = '';
+
             const drawChannel = (idx, color, viewScale = [1, 1], viewOffset = [0, 0]) => {
                 const offset = idx * 1440;
                 let min = Infinity, max = -Infinity;
+                let lastVal = null;
                 for (let i = 0; i < 1440; i++) {
                     let v = telemetryData[offset + i];
                     if (isNaN(v)) continue;
                     if (v < min) min = v;
                     if (v > max) max = v;
+                    lastVal = v;
                 }
                 if (min === Infinity) return;
                 if (max === min) { max += 0.1; min -= 0.1; }
@@ -279,6 +321,28 @@ const char index_html[] PROGMEM = R"rawliteral(
                     }
                 }
                 flush();
+
+                // Generate dynamic HTML overlays for scales and labels
+                const labelDiv = document.createElement('div');
+                labelDiv.className = 'graph-label-overlay';
+                labelDiv.style.borderColor = colorHex[idx];
+
+                // Calculate position relative to viewport
+                // viewOffset contains normal WebGL offset coords [-1.0, 1.0] and viewScale is scaling multiplier
+                // Map the vertical height segment to percentage height
+                const yOffsetPct = (1.0 - viewOffset[1]) * 50;
+                labelDiv.style.top = `calc(${yOffsetPct}% - 20px)`;
+                labelDiv.style.right = '20px';
+
+                const formattedMin = min.toFixed(1);
+                const formattedMax = max.toFixed(1);
+                const formattedCurrent = lastVal !== null ? lastVal.toFixed(1) : "N/A";
+
+                labelDiv.innerHTML = `
+                    <span style="color:${colorHex[idx]}; font-weight:bold;">${channelNames[idx]}</span>: ${formattedCurrent}
+                    <span class="graph-min-max"> (Min: ${formattedMin} | Max: ${formattedMax})</span>
+                `;
+                labelsContainer.appendChild(labelDiv);
             };
 
             if (currentMode === -1) {

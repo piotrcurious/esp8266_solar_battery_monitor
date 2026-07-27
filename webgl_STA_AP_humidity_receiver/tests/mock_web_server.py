@@ -29,14 +29,14 @@ class MockESP32Handler(http.server.SimpleHTTPRequestHandler):
                 start = content.find('R"rawliteral(') + 12
                 end = content.find(')rawliteral"')
                 self.wfile.write(content[start:end].encode())
-        elif self.path == '/data':
+        elif self.path.startswith('/data'):
             self.send_response(200)
             self.send_header('Content-type', 'application/octet-stream')
             self.end_headers()
             flat_data = [item for sublist in mock_data for item in sublist]
             binary_data = struct.pack('%sf' % len(flat_data), *flat_data)
             self.wfile.write(binary_data)
-        elif self.path == '/status':
+        elif self.path.startswith('/status'):
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
             self.end_headers()
