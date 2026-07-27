@@ -8,6 +8,9 @@
 #include <Wire.h>
 #include <U8g2lib.h>
 
+// Define this flag to restrict the receiver to AP-only mode on a predefined channel
+#define AP_mode_only
+
 // OLED pins and definition
 #define SDA_PIN 5
 #define SCL_PIN 6
@@ -360,9 +363,14 @@ void setup() {
         }
     }
 
+#ifdef AP_mode_only
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(ap_ssid, ap_password, channel, hidden, max_connection, beacon_interval);
+#else
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAP(ap_ssid, ap_password);
     WiFi.begin(current_sta_ssid.c_str(), current_sta_password.c_str());
+#endif
 
     if (udp.listenMulticast(multicastIP, multicastPort)) {
         udp.onPacket([](AsyncUDPPacket packet) {
@@ -439,7 +447,11 @@ void setup() {
     server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request){
         String json = "{";
         json += "\"packets\":" + String(total_packets) + ",";
+#ifdef AP_mode_only
+        json += "\"ips\":\"AP: " + WiFi.softAPIP().toString() + "\"";
+#else
         json += "\"ips\":\"STA: " + WiFi.localIP().toString() + ", AP: " + WiFi.softAPIP().toString() + "\"";
+#endif
         json += "}";
         request->send(200, "application/json", json);
     });
