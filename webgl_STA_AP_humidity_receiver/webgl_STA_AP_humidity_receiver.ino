@@ -22,6 +22,15 @@ int buffer_head = 0; // Circular buffer head
 uint32_t total_packets = 0;
 telemetry_frame last_frame;
 bool new_packet_received = false;
+bool has_any_packet = false;
+
+// Flags for deferring operations to loop() to avoid crashes in async/interrupt handlers
+volatile bool update_display_flag = false;
+uint32_t last_displayed_packets = 0;
+float last_displayed_voltage = 0.0f;
+
+volatile bool reboot_requested = false;
+uint32_t reboot_timer = 0;
 
 SemaphoreHandle_t bufferMutex = NULL;
 Preferences prefs;
@@ -287,12 +296,13 @@ void update_minute_tick() {
     if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         buffer_head = (buffer_head + 1) % MINUTES_GRAPH_BUFFER_MAX;
 
-        if (new_packet_received) {
-            minutes_buffer[0][buffer_head] = last_frame.radio_active_time;
-            minutes_buffer[1][buffer_head] = last_frame.voltage_ADC0;
-            minutes_buffer[2][buffer_head] = last_frame.wifi_rssi;
-            minutes_buffer[3][buffer_head] = last_frame.SH4x_rel_humidity;
-            minutes_buffer[4][buffer_head] = last_frame.SH4x_temperature;
+        // If we have received a new packet, OR if we have previously received packets (so we have valid history)
+        if (new_packet_received || has_any_packet) {
+            if (minutes_buffer[0]) minutes_buffer[0][buffer_head] = last_frame.radio_active_time;
+            if (minutes_buffer[1]) minutes_buffer[1][buffer_head] = last_frame.voltage_ADC0;
+            if (minutes_buffer[2]) minutes_buffer[2][buffer_head] = last_frame.wifi_rssi;
+            if (minutes_buffer[3]) minutes_buffer[3][buffer_head] = last_frame.SH4x_rel_humidity;
+            if (minutes_buffer[4]) minutes_buffer[4][buffer_head] = last_frame.SH4x_temperature;
             new_packet_received = false;
         } else {
             for (int j = 0; j < NUMBER_OF_BUFFERS; j++) {
@@ -358,18 +368,18 @@ void setup() {
         udp.onPacket([](AsyncUDPPacket packet) {
             if (packet.length() == sizeof(telemetry_frame)) {
                 // Mutex protection for last_frame and new_packet_received
-                uint32_t current_packets = 0;
-                float current_voltage = 0.0f;
                 if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                     memcpy(&last_frame, packet.data(), sizeof(telemetry_frame));
                     new_packet_received = true;
+                    has_any_packet = true;
                     total_packets++;
-                    current_packets = total_packets;
-                    current_voltage = last_frame.voltage_ADC0;
+
+                    // Safely set display update payload to be processed in loop()
+                    last_displayed_packets = total_packets;
+                    last_displayed_voltage = last_frame.voltage_ADC0;
+                    update_display_flag = true;
+
                     xSemaphoreGive(bufferMutex);
-                }
-                if (current_packets > 0) {
-                    updateOLEDDisplay(current_packets, current_voltage);
                 }
             }
         });
@@ -441,9 +451,9 @@ void setup() {
             saveSettings(new_ssid, new_pass);
             request->send(200, "text/plain", "Settings saved. Rebooting...");
 
-            // Delayed reboot
-            delay(1000);
-            ESP.restart();
+            // Request delayed reboot asynchronously inside loop() to avoid blocking async web server thread
+            reboot_requested = true;
+            reboot_timer = millis();
         } else {
             request->send(400, "text/plain", "Missing parameters");
         }
@@ -457,5 +467,23 @@ void loop() {
     if (millis() - last_tick >= 60000) {
         update_minute_tick();
         last_tick = millis();
+    }
+
+    // Safely update display in main loop/thread context rather than async callback
+    if (update_display_flag) {
+        uint32_t p;
+        float v;
+        if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            p = last_displayed_packets;
+            v = last_displayed_voltage;
+            update_display_flag = false;
+            xSemaphoreGive(bufferMutex);
+            updateOLEDDisplay(p, v);
+        }
+    }
+
+    // Handle asynchronous delayed reboot request
+    if (reboot_requested && (millis() - reboot_timer >= 1000)) {
+        ESP.restart();
     }
 }
