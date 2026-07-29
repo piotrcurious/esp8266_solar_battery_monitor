@@ -6,6 +6,36 @@
 #include <freertos/semphr.h>
 #include <Preferences.h>
 
+// Define this flag to restrict the receiver to AP-only mode on a predefined channel
+#define AP_mode_only
+
+// Define this flag to enable SSD1306 OLED display and Boot button support
+#define USE_MINI_OLED
+
+#ifdef USE_MINI_OLED
+#include <Wire.h>
+#include <U8g2lib.h>
+
+// OLED pins and definition
+#define SDA_PIN 5
+#define SCL_PIN 6
+#define BUTTON_PIN 9  // ESP32-C3 Boot button is on GPIO 9
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
+
+// Display modes:
+// 0: Overall (Packets + Voltage)
+// 1: Voltage
+// 2: Temperature
+// 3: Humidity
+// 4: RSSI
+// 5: Radio Active Time
+#define NUM_OLED_MODES 6
+int oled_display_mode = 0;
+bool oled_is_asleep = false;
+uint32_t oled_last_activity = 0;
+const uint32_t oled_timeout_ms = 3600000; // 1 hour
+#endif
+
 #define NUMBER_OF_BUFFERS 5
 #define MINUTES_GRAPH_BUFFER_MAX 1440
 
@@ -15,6 +45,15 @@ int buffer_head = 0; // Circular buffer head
 uint32_t total_packets = 0;
 telemetry_frame last_frame;
 bool new_packet_received = false;
+bool has_any_packet = false;
+
+// Flags for deferring operations to loop() to avoid crashes in async/interrupt handlers
+volatile bool update_display_flag = false;
+uint32_t last_displayed_packets = 0;
+telemetry_frame last_displayed_frame;
+
+volatile bool reboot_requested = false;
+uint32_t reboot_timer = 0;
 
 SemaphoreHandle_t bufferMutex = NULL;
 Preferences prefs;
@@ -64,9 +103,30 @@ const char index_html[] PROGMEM = R"rawliteral(
         .modal-content h2 { margin-top: 0; font-size: 18px; }
         .modal-content input { width: 100%; padding: 8px; margin: 10px 0; background: #333; border: 1px solid #555; color: white; box-sizing: border-box; }
         .modal-content .actions { display: flex; justify-content: flex-end; gap: 10px; }
+
+        /* Graph Labels Overlay */
+        .graph-label-overlay {
+            position: absolute;
+            pointer-events: none;
+            font-family: monospace;
+            font-size: 11px;
+            color: #ccc;
+            background: rgba(10, 10, 10, 0.85);
+            padding: 4px 8px;
+            border-radius: 4px;
+            border: 1px solid #333;
+            z-index: 5;
+            box-shadow: 0 0 8px rgba(0,0,0,0.5);
+        }
+        .graph-min-max {
+            font-size: 10px;
+            opacity: 0.8;
+            margin-left: 5px;
+        }
     </style>
 </head>
 <body>
+    <div id="labels-container"></div>
     <div id="controls">
         <div style="margin-bottom:10px; font-weight:bold; color:#aaa; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Channels</div>
         <button id="btn-combined" class="btn active" onclick="setMode(-1)"><span class="legend-color" style="background:white; border:1px solid #888"></span>Overlay View</button>
@@ -106,12 +166,28 @@ const char index_html[] PROGMEM = R"rawliteral(
         let isStacked = false;
         let telemetryData = new Float32Array(5 * 1440);
 
+        const channelNames = [
+            "TX Active",
+            "Voltage",
+            "RSSI",
+            "Humidity",
+            "Temperature"
+        ];
+
         const colors = [
             [1.0, 0.2, 0.2, 1.0], // Red
             [0.2, 1.0, 0.2, 1.0], // Green
             [1.0, 1.0, 0.2, 1.0], // Yellow
             [0.3, 0.6, 1.0, 1.0], // Blue
             [0.9, 0.9, 0.9, 1.0]  // White
+        ];
+
+        const colorHex = [
+            "#ff3333",
+            "#33ff33",
+            "#ffff33",
+            "#4da6ff",
+            "#e6e6e6"
         ];
 
         const vsSource = `
@@ -194,18 +270,27 @@ const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function fetchData() {
+            // Fetch status independently with cache-busting to ensure real-time packet & IP updates
             try {
-                const response = await fetch('/data');
-                const buffer = await response.arrayBuffer();
-                telemetryData = new Float32Array(buffer);
-
-                const statusRes = await fetch('/status');
+                const statusRes = await fetch('/status?t=' + Date.now());
                 const status = await statusRes.json();
                 document.getElementById('pkt').innerText = status.packets;
                 document.getElementById('ips').innerText = status.ips;
+            } catch (e) {
+                console.error("Error fetching status:", e);
+            }
 
-                draw();
-            } catch (e) {}
+            // Fetch graph binary data independently
+            try {
+                const response = await fetch('/data?t=' + Date.now());
+                if (response.ok) {
+                    const buffer = await response.arrayBuffer();
+                    telemetryData = new Float32Array(buffer);
+                    draw();
+                }
+            } catch (e) {
+                console.error("Error fetching telemetry data:", e);
+            }
         }
 
         function draw() {
@@ -219,14 +304,19 @@ const char index_html[] PROGMEM = R"rawliteral(
             gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
             gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, 0, 0);
 
+            const labelsContainer = document.getElementById('labels-container');
+            labelsContainer.innerHTML = '';
+
             const drawChannel = (idx, color, viewScale = [1, 1], viewOffset = [0, 0]) => {
                 const offset = idx * 1440;
                 let min = Infinity, max = -Infinity;
+                let lastVal = null;
                 for (let i = 0; i < 1440; i++) {
                     let v = telemetryData[offset + i];
                     if (isNaN(v)) continue;
                     if (v < min) min = v;
                     if (v > max) max = v;
+                    lastVal = v;
                 }
                 if (min === Infinity) return;
                 if (max === min) { max += 0.1; min -= 0.1; }
@@ -251,6 +341,33 @@ const char index_html[] PROGMEM = R"rawliteral(
                     }
                 }
                 flush();
+
+                // Generate dynamic HTML overlays for scales and labels
+                const labelDiv = document.createElement('div');
+                labelDiv.className = 'graph-label-overlay';
+                labelDiv.style.borderColor = colorHex[idx];
+
+                // Calculate position relative to viewport
+                // viewOffset contains normal WebGL offset coords [-1.0, 1.0] and viewScale is scaling multiplier
+                // Map the vertical height segment to percentage height
+                const yOffsetPct = (1.0 - viewOffset[1]) * 50;
+                if (currentMode === -1 && !isStacked) {
+                    // Stagger the overlays in non-stacked combined/overlay view to prevent overlapping in the top-right
+                    labelDiv.style.top = `calc(10px + ${idx * 30}px)`;
+                } else {
+                    labelDiv.style.top = `calc(${yOffsetPct}% - 20px)`;
+                }
+                labelDiv.style.right = '20px';
+
+                const formattedMin = min.toFixed(1);
+                const formattedMax = max.toFixed(1);
+                const formattedCurrent = lastVal !== null ? lastVal.toFixed(1) : "N/A";
+
+                labelDiv.innerHTML = `
+                    <span style="color:${colorHex[idx]}; font-weight:bold;">${channelNames[idx]}</span>: ${formattedCurrent}
+                    <span class="graph-min-max"> (Min: ${formattedMin} | Max: ${formattedMax})</span>
+                `;
+                labelsContainer.appendChild(labelDiv);
             };
 
             if (currentMode === -1) {
@@ -280,12 +397,13 @@ void update_minute_tick() {
     if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         buffer_head = (buffer_head + 1) % MINUTES_GRAPH_BUFFER_MAX;
 
-        if (new_packet_received) {
-            minutes_buffer[0][buffer_head] = last_frame.radio_active_time;
-            minutes_buffer[1][buffer_head] = last_frame.voltage_ADC0;
-            minutes_buffer[2][buffer_head] = last_frame.wifi_rssi;
-            minutes_buffer[3][buffer_head] = last_frame.SH4x_rel_humidity;
-            minutes_buffer[4][buffer_head] = last_frame.SH4x_temperature;
+        // If we have received a new packet, OR if we have previously received packets (so we have valid history)
+        if (new_packet_received || has_any_packet) {
+            if (minutes_buffer[0]) minutes_buffer[0][buffer_head] = last_frame.radio_active_time;
+            if (minutes_buffer[1]) minutes_buffer[1][buffer_head] = last_frame.voltage_ADC0;
+            if (minutes_buffer[2]) minutes_buffer[2][buffer_head] = last_frame.wifi_rssi;
+            if (minutes_buffer[3]) minutes_buffer[3][buffer_head] = last_frame.SH4x_rel_humidity;
+            if (minutes_buffer[4]) minutes_buffer[4][buffer_head] = last_frame.SH4x_temperature;
             new_packet_received = false;
         } else {
             for (int j = 0; j < NUMBER_OF_BUFFERS; j++) {
@@ -298,8 +416,74 @@ void update_minute_tick() {
     }
 }
 
+#ifdef USE_MINI_OLED
+// OLED Display Helper
+void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
+    if (oled_is_asleep) {
+        return;
+    }
+
+    u8g2.clearBuffer();
+    u8g2.setDrawColor(1);
+    u8g2.setFont(u8g2_font_5x8_tr);
+
+    char line1[32] = "";
+    char line2[32] = "";
+
+    switch (oled_display_mode) {
+        case 0: // Overall
+            snprintf(line1, sizeof(line1), "Pkts: %u", packets);
+            snprintf(line2, sizeof(line2), "Volt: %.2fV", frame.voltage_ADC0);
+            break;
+        case 1: // Voltage
+            snprintf(line1, sizeof(line1), "MODE: Voltage");
+            snprintf(line2, sizeof(line2), "%.2f V", frame.voltage_ADC0);
+            break;
+        case 2: // Temperature
+            snprintf(line1, sizeof(line1), "MODE: Temp");
+            snprintf(line2, sizeof(line2), "%.1f C", frame.SH4x_temperature);
+            break;
+        case 3: // Humidity
+            snprintf(line1, sizeof(line1), "MODE: Humid");
+            snprintf(line2, sizeof(line2), "%.1f %%", frame.SH4x_rel_humidity);
+            break;
+        case 4: // RSSI
+            snprintf(line1, sizeof(line1), "MODE: RSSI");
+            snprintf(line2, sizeof(line2), "%.1f dBm", frame.wifi_rssi);
+            break;
+        case 5: // Radio Active Time
+            snprintf(line1, sizeof(line1), "MODE: RadioTx");
+            snprintf(line2, sizeof(line2), "%.1f ms", frame.radio_active_time);
+            break;
+    }
+
+    u8g2.drawStr(0, 12, line1);
+    u8g2.drawStr(0, 28, line2);
+    u8g2.sendBuffer();
+}
+#endif
+
 void setup() {
     Serial.begin(115200);
+
+#ifdef USE_MINI_OLED
+    // Initialize built-in Boot Button
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+    // Initialize I2C and OLED display
+    Wire.begin(SDA_PIN, SCL_PIN);
+    u8g2.begin();
+
+    // Draw initial state or loading screen
+    u8g2.clearBuffer();
+    u8g2.setDrawColor(1);
+    u8g2.setFont(u8g2_font_5x8_tr);
+    u8g2.drawStr(0, 12, "Booting...");
+    u8g2.drawStr(0, 28, "Waiting pkts");
+    u8g2.sendBuffer();
+
+    oled_last_activity = millis();
+#endif
 
     bufferMutex = xSemaphoreCreateMutex();
     loadSettings();
@@ -314,9 +498,14 @@ void setup() {
         }
     }
 
+#ifdef AP_mode_only
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(ap_ssid, ap_password, channel, hidden, max_connection, beacon_interval);
+#else
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAP(ap_ssid, ap_password);
     WiFi.begin(current_sta_ssid.c_str(), current_sta_password.c_str());
+#endif
 
     if (udp.listenMulticast(multicastIP, multicastPort)) {
         udp.onPacket([](AsyncUDPPacket packet) {
@@ -325,7 +514,14 @@ void setup() {
                 if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                     memcpy(&last_frame, packet.data(), sizeof(telemetry_frame));
                     new_packet_received = true;
+                    has_any_packet = true;
                     total_packets++;
+
+                    // Safely set display update payload to be processed in loop()
+                    last_displayed_packets = total_packets;
+                    last_displayed_frame = last_frame;
+                    update_display_flag = true;
+
                     xSemaphoreGive(bufferMutex);
                 }
             }
@@ -380,15 +576,22 @@ void setup() {
 
             return bytes_to_copy;
         });
+        response->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         request->send(response);
     });
 
     server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request){
         String json = "{";
         json += "\"packets\":" + String(total_packets) + ",";
+#ifdef AP_mode_only
+        json += "\"ips\":\"AP: " + WiFi.softAPIP().toString() + "\"";
+#else
         json += "\"ips\":\"STA: " + WiFi.localIP().toString() + ", AP: " + WiFi.softAPIP().toString() + "\"";
+#endif
         json += "}";
-        request->send(200, "application/json", json);
+        AsyncWebServerResponse *response = request->beginResponse(200, "application/json", json);
+        response->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        request->send(response);
     });
 
     server.on("/settings", HTTP_POST, [](AsyncWebServerRequest *request){
@@ -398,9 +601,9 @@ void setup() {
             saveSettings(new_ssid, new_pass);
             request->send(200, "text/plain", "Settings saved. Rebooting...");
 
-            // Delayed reboot
-            delay(1000);
-            ESP.restart();
+            // Request delayed reboot asynchronously inside loop() to avoid blocking async web server thread
+            reboot_requested = true;
+            reboot_timer = millis();
         } else {
             request->send(400, "text/plain", "Missing parameters");
         }
@@ -415,4 +618,68 @@ void loop() {
         update_minute_tick();
         last_tick = millis();
     }
+
+#ifdef USE_MINI_OLED
+    // Scan for debounced button press (Boot button is on GPIO 9, active LOW)
+    static uint8_t last_btn_state = HIGH;
+    static uint32_t last_debounce_time = 0;
+    uint8_t current_btn_state = digitalRead(BUTTON_PIN);
+
+    if (current_btn_state != last_btn_state) {
+        if (millis() - last_debounce_time >= 50) { // 50ms debounce time
+            last_debounce_time = millis();
+            if (current_btn_state == LOW) { // Button was pressed down
+                if (oled_is_asleep) {
+                    // Wake up display and restore previously saved mode
+                    oled_is_asleep = false;
+                    u8g2.setPowerSave(0);
+                    // Reset inactivity timer
+                    oled_last_activity = millis();
+
+                    // Immediately trigger display refresh with the restored mode
+                    update_display_flag = true;
+                } else {
+                    // Display is already active, cycle through modes (0 to 5)
+                    oled_display_mode = (oled_display_mode + 1) % NUM_OLED_MODES;
+                    // Reset inactivity timer
+                    oled_last_activity = millis();
+
+                    // Immediately trigger display refresh
+                    update_display_flag = true;
+                }
+            }
+            last_btn_state = current_btn_state;
+        }
+    }
+
+    // Handle 1 hour inactivity display sleep
+    if (!oled_is_asleep && (millis() - oled_last_activity >= oled_timeout_ms)) {
+        oled_is_asleep = true;
+        u8g2.setPowerSave(1); // Put display in power saving sleep mode
+    }
+
+    // Safely update display in main loop/thread context rather than async callback,
+    // rate-limiting display updates to at most once per 1000ms to prevent CPU starvation on ESP32-C3
+    static uint32_t last_display_time = 0;
+    if (update_display_flag && (millis() - last_display_time >= 1000)) {
+        uint32_t p;
+        telemetry_frame f;
+        if (xSemaphoreTake(bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            p = last_displayed_packets;
+            f = last_displayed_frame;
+            update_display_flag = false;
+            xSemaphoreGive(bufferMutex);
+            updateOLEDDisplay(p, f);
+            last_display_time = millis();
+        }
+    }
+#endif
+
+    // Handle asynchronous delayed reboot request
+    if (reboot_requested && (millis() - reboot_timer >= 1000)) {
+        ESP.restart();
+    }
+
+    // Yield CPU time to background FreeRTOS tasks (WiFi, AsyncWebServer, etc.)
+    delay(10);
 }
