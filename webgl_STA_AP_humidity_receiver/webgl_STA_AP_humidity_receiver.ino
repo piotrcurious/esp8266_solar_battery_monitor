@@ -5,11 +5,16 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <Preferences.h>
-#include <Wire.h>
-#include <U8g2lib.h>
 
 // Define this flag to restrict the receiver to AP-only mode on a predefined channel
 #define AP_mode_only
+
+// Define this flag to enable SSD1306 OLED display and Boot button support
+#define USE_MINI_OLED
+
+#ifdef USE_MINI_OLED
+#include <Wire.h>
+#include <U8g2lib.h>
 
 // OLED pins and definition
 #define SDA_PIN 5
@@ -29,6 +34,7 @@ int oled_display_mode = 0;
 bool oled_is_asleep = false;
 uint32_t oled_last_activity = 0;
 const uint32_t oled_timeout_ms = 3600000; // 1 hour
+#endif
 
 #define NUMBER_OF_BUFFERS 5
 #define MINUTES_GRAPH_BUFFER_MAX 1440
@@ -410,6 +416,7 @@ void update_minute_tick() {
     }
 }
 
+#ifdef USE_MINI_OLED
 // OLED Display Helper
 void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
     if (oled_is_asleep) {
@@ -454,10 +461,12 @@ void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
     u8g2.drawStr(0, 28, line2);
     u8g2.sendBuffer();
 }
+#endif
 
 void setup() {
     Serial.begin(115200);
 
+#ifdef USE_MINI_OLED
     // Initialize built-in Boot Button
     pinMode(BUTTON_PIN, INPUT_PULLUP);
 
@@ -473,8 +482,10 @@ void setup() {
     u8g2.drawStr(0, 28, "Waiting pkts");
     u8g2.sendBuffer();
 
-    bufferMutex = xSemaphoreCreateMutex();
     oled_last_activity = millis();
+#endif
+
+    bufferMutex = xSemaphoreCreateMutex();
     loadSettings();
 
     // Dynamic allocation of individual buffers
@@ -608,6 +619,7 @@ void loop() {
         last_tick = millis();
     }
 
+#ifdef USE_MINI_OLED
     // Scan for debounced button press (Boot button is on GPIO 9, active LOW)
     static uint8_t last_btn_state = HIGH;
     static uint32_t last_debounce_time = 0;
@@ -661,6 +673,7 @@ void loop() {
             last_display_time = millis();
         }
     }
+#endif
 
     // Handle asynchronous delayed reboot request
     if (reboot_requested && (millis() - reboot_timer >= 1000)) {
