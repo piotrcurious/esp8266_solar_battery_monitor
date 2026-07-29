@@ -29,12 +29,19 @@ U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 // 3: Humidity
 // 4: RSSI
 // 5: Radio Active Time
-#define NUM_OLED_MODES 6
+// 6: Avg Packet Interval
+#define NUM_OLED_MODES 7
 int oled_display_mode = 0;
 bool oled_is_asleep = false;
 uint32_t oled_last_activity = 0;
 const uint32_t oled_timeout_ms = 3600000; // 1 hour
+int last_dot_x = -1;
+int last_dot_y = -1;
 #endif
+
+// Track packet arrival times and moving average
+uint32_t last_packet_time_ms = 0;
+float avg_packet_interval_ms = 0.0f;
 
 #define NUMBER_OF_BUFFERS 5
 #define MINUTES_GRAPH_BUFFER_MAX 1440
@@ -417,6 +424,26 @@ void update_minute_tick() {
 }
 
 #ifdef USE_MINI_OLED
+// Maps a progress value from 0.0 to 1.0 to pixel coordinates along the border perimeter of a 72x40 display
+void get_border_coords(float progress, int &x, int &y) {
+    int step = (int)(progress * 220.0f) % 220;
+    if (step < 0) step += 220;
+
+    if (step < 71) {
+        x = step;
+        y = 0;
+    } else if (step < 110) {
+        x = 71;
+        y = step - 71;
+    } else if (step < 181) {
+        x = 71 - (step - 110);
+        y = 39;
+    } else {
+        x = 0;
+        y = 39 - (step - 181);
+    }
+}
+
 // OLED Display Helper
 void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
     if (oled_is_asleep) {
@@ -455,10 +482,32 @@ void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
             snprintf(line1, sizeof(line1), "MODE: RadioTx");
             snprintf(line2, sizeof(line2), "%.1f ms", frame.radio_active_time);
             break;
+        case 6: // Avg Packet Interval
+            snprintf(line1, sizeof(line1), "MODE: AvgInterval");
+            snprintf(line2, sizeof(line2), "%.1fs", avg_packet_interval_ms / 1000.0f);
+            break;
     }
 
     u8g2.drawStr(0, 12, line1);
     u8g2.drawStr(0, 28, line2);
+
+    // Initial dot drawing on full refresh
+    if (avg_packet_interval_ms > 0.0f && last_packet_time_ms > 0) {
+        uint32_t elapsed = millis() - last_packet_time_ms;
+        float progress = (float)elapsed / avg_packet_interval_ms;
+        if (progress > 1.0f) {
+            progress = fmodf(progress, 1.0f);
+        }
+        int new_dot_x, new_dot_y;
+        get_border_coords(progress, new_dot_x, new_dot_y);
+        u8g2.drawPixel(new_dot_x, new_dot_y);
+        last_dot_x = new_dot_x;
+        last_dot_y = new_dot_y;
+    } else {
+        last_dot_x = -1;
+        last_dot_y = -1;
+    }
+
     u8g2.sendBuffer();
 }
 #endif
@@ -516,6 +565,18 @@ void setup() {
                     new_packet_received = true;
                     has_any_packet = true;
                     total_packets++;
+
+                    // Calculate moving average of packet arrival intervals
+                    uint32_t now = millis();
+                    if (last_packet_time_ms != 0) {
+                        uint32_t interval = now - last_packet_time_ms;
+                        if (avg_packet_interval_ms == 0.0f) {
+                            avg_packet_interval_ms = (float)interval;
+                        } else {
+                            avg_packet_interval_ms = 0.1f * interval + 0.9f * avg_packet_interval_ms;
+                        }
+                    }
+                    last_packet_time_ms = now;
 
                     // Safely set display update payload to be processed in loop()
                     last_displayed_packets = total_packets;
@@ -671,6 +732,37 @@ void loop() {
             xSemaphoreGive(bufferMutex);
             updateOLEDDisplay(p, f);
             last_display_time = millis();
+        }
+    }
+
+    // Rate-limited optimal moving dot update (at most every 500ms / 2Hz) to prevent CPU starvation
+    static uint32_t last_dot_update_time = 0;
+    if (!oled_is_asleep && avg_packet_interval_ms > 0.0f && last_packet_time_ms > 0) {
+        if (millis() - last_dot_update_time >= 500) {
+            uint32_t elapsed = millis() - last_packet_time_ms;
+            float progress = (float)elapsed / avg_packet_interval_ms;
+            if (progress > 1.0f) {
+                progress = fmodf(progress, 1.0f);
+            }
+            int new_dot_x, new_dot_y;
+            get_border_coords(progress, new_dot_x, new_dot_y);
+
+            if (new_dot_x != last_dot_x || new_dot_y != last_dot_y) {
+                // Erase old dot optimally from the buffer
+                if (last_dot_x >= 0 && last_dot_y >= 0) {
+                    u8g2.setDrawColor(0);
+                    u8g2.drawPixel(last_dot_x, last_dot_y);
+                }
+                // Draw new dot
+                u8g2.setDrawColor(1);
+                u8g2.drawPixel(new_dot_x, new_dot_y);
+
+                last_dot_x = new_dot_x;
+                last_dot_y = new_dot_y;
+
+                u8g2.sendBuffer();
+            }
+            last_dot_update_time = millis();
         }
     }
 #endif
