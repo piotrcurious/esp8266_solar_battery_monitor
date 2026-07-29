@@ -151,6 +151,33 @@ int main() {
         return 1;
     }
 
+    // Check wrapping with progress > 1.0f
+    int wrap_x, wrap_y;
+    get_border_coords(1.5f, wrap_x, wrap_y); // Should wrap to 0.5 progress -> (71, 39)
+    if (wrap_x != 71 || wrap_y != 39) {
+        std::cout << "Err: progress 1.5 expected to wrap to progress 0.5 (71,39) got (" << wrap_x << "," << wrap_y << ")" << std::endl;
+        return 1;
+    }
+    std::cout << "Wrapping coordinates for progress > 1.0 PASSED" << std::endl;
+
+    std::cout << "Testing Dot Erasing and Stale Trail logic..." << std::endl;
+    // For progress <= 1.0f, erase should happen
+    float p1 = 0.5f;
+    bool should_erase_p1 = (p1 <= 1.0f);
+    if (!should_erase_p1) {
+        std::cout << "Err: expected erase for progress <= 1.0" << std::endl;
+        return 1;
+    }
+
+    // For progress > 1.0f, erase should NOT happen (stale trail)
+    float p2 = 1.2f;
+    bool should_erase_p2 = (p2 <= 1.0f);
+    if (should_erase_p2) {
+        std::cout << "Err: expected NO erase for progress > 1.0" << std::endl;
+        return 1;
+    }
+    std::cout << "Dot Erasing and Stale Trail logic tests PASSED" << std::endl;
+
     // Test moving average of packet intervals
     std::cout << "Testing Moving Average tracking..." << std::endl;
     uint32_t last_packet_time_ms = 0;

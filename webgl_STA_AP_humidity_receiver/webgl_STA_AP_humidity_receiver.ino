@@ -25,18 +25,31 @@ U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 // Display modes:
 // 0: Overall (Packets + Voltage)
 // 1: Voltage
-// 2: Temperature
-// 3: Humidity
-// 4: RSSI
-// 5: Radio Active Time
-// 6: Avg Packet Interval
-#define NUM_OLED_MODES 7
+// 2: Voltage Zoom (large font)
+// 3: Temperature
+// 4: Temperature Zoom (large font)
+// 5: Humidity
+// 6: Humidity Zoom (large font)
+// 7: RSSI
+// 8: RSSI Zoom (large font)
+// 9: Radio Active Time
+// 10: Radio Active Time Zoom (large font)
+// 11: Avg Packet Interval
+// 12: Avg Packet Interval Zoom (large font)
+// 13: Summary Screen (configurable summary)
+#define NUM_OLED_MODES 14
 int oled_display_mode = 0;
 bool oled_is_asleep = false;
 uint32_t oled_last_activity = 0;
 const uint32_t oled_timeout_ms = 3600000; // 1 hour
 int last_dot_x = -1;
 int last_dot_y = -1;
+
+// Summary screen compile-time configuration: comment out/uncomment to customize the Summary Screen
+#define SUMMARY_SHOW_VOLTAGE
+#define SUMMARY_SHOW_TEMP
+#define SUMMARY_SHOW_HUMID
+#define SUMMARY_SHOW_RSSI
 #endif
 
 // Track packet arrival times and moving average
@@ -424,7 +437,7 @@ void update_minute_tick() {
 }
 
 #ifdef USE_MINI_OLED
-// Maps a progress value from 0.0 to 1.0 to pixel coordinates along the border perimeter of a 72x40 display
+// Maps a progress value to pixel coordinates along the border perimeter of a 72x40 display
 void get_border_coords(float progress, int &x, int &y) {
     int step = (int)(progress * 220.0f) % 220;
     if (step < 0) step += 220;
@@ -444,6 +457,14 @@ void get_border_coords(float progress, int &x, int &y) {
     }
 }
 
+// Draws a center-aligned string at vertical coordinate y
+void drawCenteredStr(const char* str, int y) {
+    int w = u8g2.getStrWidth(str);
+    int x = (72 - w) / 2;
+    if (x < 0) x = 0;
+    u8g2.drawStr(x, y, str);
+}
+
 // OLED Display Helper
 void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
     if (oled_is_asleep) {
@@ -452,52 +473,105 @@ void updateOLEDDisplay(uint32_t packets, const telemetry_frame& frame) {
 
     u8g2.clearBuffer();
     u8g2.setDrawColor(1);
-    u8g2.setFont(u8g2_font_5x8_tr);
 
-    char line1[32] = "";
-    char line2[32] = "";
+    char buf[32] = "";
 
-    switch (oled_display_mode) {
-        case 0: // Overall
-            snprintf(line1, sizeof(line1), "Pkts: %u", packets);
-            snprintf(line2, sizeof(line2), "Volt: %.2fV", frame.voltage_ADC0);
-            break;
-        case 1: // Voltage
-            snprintf(line1, sizeof(line1), "MODE: Voltage");
-            snprintf(line2, sizeof(line2), "%.2f V", frame.voltage_ADC0);
-            break;
-        case 2: // Temperature
-            snprintf(line1, sizeof(line1), "MODE: Temp");
-            snprintf(line2, sizeof(line2), "%.1f C", frame.SH4x_temperature);
-            break;
-        case 3: // Humidity
-            snprintf(line1, sizeof(line1), "MODE: Humid");
-            snprintf(line2, sizeof(line2), "%.1f %%", frame.SH4x_rel_humidity);
-            break;
-        case 4: // RSSI
-            snprintf(line1, sizeof(line1), "MODE: RSSI");
-            snprintf(line2, sizeof(line2), "%.1f dBm", frame.wifi_rssi);
-            break;
-        case 5: // Radio Active Time
-            snprintf(line1, sizeof(line1), "MODE: RadioTx");
-            snprintf(line2, sizeof(line2), "%.1f ms", frame.radio_active_time);
-            break;
-        case 6: // Avg Packet Interval
-            snprintf(line1, sizeof(line1), "MODE: AvgInterval");
-            snprintf(line2, sizeof(line2), "%.1fs", avg_packet_interval_ms / 1000.0f);
-            break;
+    // Determine if we are in a large-font zoom mode (even modes between 2 and 12)
+    bool is_zoom_mode = (oled_display_mode >= 2 && oled_display_mode <= 12 && oled_display_mode % 2 == 0);
+
+    if (is_zoom_mode) {
+        u8g2.setFont(u8g2_font_logisoso20_tr);
+        switch (oled_display_mode) {
+            case 2:  // Voltage Zoom
+                snprintf(buf, sizeof(buf), "%.2f", frame.voltage_ADC0);
+                break;
+            case 4:  // Temperature Zoom
+                snprintf(buf, sizeof(buf), "%.1f", frame.SH4x_temperature);
+                break;
+            case 6:  // Humidity Zoom
+                snprintf(buf, sizeof(buf), "%.1f", frame.SH4x_rel_humidity);
+                break;
+            case 8:  // RSSI Zoom
+                snprintf(buf, sizeof(buf), "%.1f", frame.wifi_rssi);
+                break;
+            case 10: // Radio Active Time Zoom
+                snprintf(buf, sizeof(buf), "%.1f", frame.radio_active_time);
+                break;
+            case 12: // Avg Packet Interval Zoom
+                snprintf(buf, sizeof(buf), "%.1f", avg_packet_interval_ms / 1000.0f);
+                break;
+        }
+        drawCenteredStr(buf, 30);
+    } else if (oled_display_mode == 13) {
+        // Summary Screen
+        u8g2.setFont(u8g2_font_5x8_tr);
+        int line_y = 8;
+#ifdef SUMMARY_SHOW_VOLTAGE
+        snprintf(buf, sizeof(buf), "V: %.2fV", frame.voltage_ADC0);
+        u8g2.drawStr(2, line_y, buf);
+        line_y += 8;
+#endif
+#ifdef SUMMARY_SHOW_TEMP
+        snprintf(buf, sizeof(buf), "T: %.1fC", frame.SH4x_temperature);
+        u8g2.drawStr(2, line_y, buf);
+        line_y += 8;
+#endif
+#ifdef SUMMARY_SHOW_HUMID
+        snprintf(buf, sizeof(buf), "H: %.1f%%", frame.SH4x_rel_humidity);
+        u8g2.drawStr(2, line_y, buf);
+        line_y += 8;
+#endif
+#ifdef SUMMARY_SHOW_RSSI
+        snprintf(buf, sizeof(buf), "R: %.1fdBm", frame.wifi_rssi);
+        u8g2.drawStr(2, line_y, buf);
+        line_y += 8;
+#endif
+    } else {
+        // Standard small font screens
+        u8g2.setFont(u8g2_font_5x8_tr);
+        char line1[32] = "";
+        char line2[32] = "";
+
+        switch (oled_display_mode) {
+            case 0: // Overall
+                snprintf(line1, sizeof(line1), "Pkts: %u", packets);
+                snprintf(line2, sizeof(line2), "Volt: %.2fV", frame.voltage_ADC0);
+                break;
+            case 1: // Voltage
+                snprintf(line1, sizeof(line1), "Voltage");
+                snprintf(line2, sizeof(line2), "%.2f V", frame.voltage_ADC0);
+                break;
+            case 3: // Temperature
+                snprintf(line1, sizeof(line1), "Temp");
+                snprintf(line2, sizeof(line2), "%.1f C", frame.SH4x_temperature);
+                break;
+            case 5: // Humidity
+                snprintf(line1, sizeof(line1), "Humid");
+                snprintf(line2, sizeof(line2), "%.1f %%", frame.SH4x_rel_humidity);
+                break;
+            case 7: // RSSI
+                snprintf(line1, sizeof(line1), "RSSI");
+                snprintf(line2, sizeof(line2), "%.1f dBm", frame.wifi_rssi);
+                break;
+            case 9: // Radio Active Time
+                snprintf(line1, sizeof(line1), "RadioTx");
+                snprintf(line2, sizeof(line2), "%.1f ms", frame.radio_active_time);
+                break;
+            case 11: // Avg Packet Interval
+                snprintf(line1, sizeof(line1), "AvgInterval");
+                snprintf(line2, sizeof(line2), "%.1fs", avg_packet_interval_ms / 1000.0f);
+                break;
+        }
+
+        u8g2.drawStr(0, 12, line1);
+        u8g2.drawStr(0, 28, line2);
     }
-
-    u8g2.drawStr(0, 12, line1);
-    u8g2.drawStr(0, 28, line2);
 
     // Initial dot drawing on full refresh
     if (avg_packet_interval_ms > 0.0f && last_packet_time_ms > 0) {
         uint32_t elapsed = millis() - last_packet_time_ms;
         float progress = (float)elapsed / avg_packet_interval_ms;
-        if (progress > 1.0f) {
-            progress = fmodf(progress, 1.0f);
-        }
+        // Draw the dot at current progress (progress can exceed 1.0f if stale, but get_border_coords wraps step automatically)
         int new_dot_x, new_dot_y;
         get_border_coords(progress, new_dot_x, new_dot_y);
         u8g2.drawPixel(new_dot_x, new_dot_y);
@@ -741,17 +815,17 @@ void loop() {
         if (millis() - last_dot_update_time >= 500) {
             uint32_t elapsed = millis() - last_packet_time_ms;
             float progress = (float)elapsed / avg_packet_interval_ms;
-            if (progress > 1.0f) {
-                progress = fmodf(progress, 1.0f);
-            }
             int new_dot_x, new_dot_y;
             get_border_coords(progress, new_dot_x, new_dot_y);
 
             if (new_dot_x != last_dot_x || new_dot_y != last_dot_y) {
-                // Erase old dot optimally from the buffer
-                if (last_dot_x >= 0 && last_dot_y >= 0) {
-                    u8g2.setDrawColor(0);
-                    u8g2.drawPixel(last_dot_x, last_dot_y);
+                // If progress exceeds 1.0f, the packet is late (stale data).
+                // Do not erase the previous dot position to indicate stale data.
+                if (progress <= 1.0f) {
+                    if (last_dot_x >= 0 && last_dot_y >= 0) {
+                        u8g2.setDrawColor(0);
+                        u8g2.drawPixel(last_dot_x, last_dot_y);
+                    }
                 }
                 // Draw new dot
                 u8g2.setDrawColor(1);
